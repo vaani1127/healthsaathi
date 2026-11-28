@@ -185,7 +185,7 @@ claim earlier coverage.
     do not wait for it) builds each clinic's proof tree up to its latest checkpoint and runs the
     full audit check once, one clinic after another, logging "warmup start" and "warmup done"
     with seconds per clinic. A failure is logged and ignored. Each of the two API worker
-    processes warms its own caches, so the two warm-ups can run at the same time.
+    processes warms its own caches (they took turns from v0.1.11, below).
   - Every patient-data read appends an access event, which changes the log's fingerprint, so
     the audit page would have re-run the full check after any use of the app. Now, when the
     rows verified last time still number the same and have the same highest xmin (one SQL
@@ -198,6 +198,42 @@ claim earlier coverage.
     the full re-hash took 6.26 s, the full audit check 8.06 s): the audit page with rows appended
     since the last check took 0.35 s, the startup warm-up of the clinic from empty caches 9.28 s,
     and health answered within 0.311 s while it ran (`test_large_log.py`).
+- **Warm-up incident on v0.1.10 and the fix in v0.1.11 (28 November 2026).** The v0.1.10 deploy
+  finished at 16:46:51 UTC. Both API workers started their warm-up at 16:45:51 UTC and both
+  were ended by uvicorn about 82 s later ("Child process [7] died" and "[8] died", around 16:47
+  UTC) for missing the 30 s health ping. dmesg showed no out-of-memory kill. The VM (2 vCPUs,
+  887 MB) had a load average of 4.14 and about 930 MB of swap in use, and the anchor job's own
+  full check in the worker container (started 16:45:34 UTC) ran at the same time. uvicorn
+  started replacement workers (processes 155 and 215), whose warm-ups finished in 46.7 s and
+  56.9 s. Caddy logged no 502 outside the container switch (12 on `/ready`, 16:45:26 to
+  16:45:50 UTC). Read from the VM's container logs during the deploy check. The likely cause:
+  the event loop converted every fetched row (about 86,000 payloads) to Python values before
+  handing them to the worker thread, and with three full checks at once on two CPUs in swap
+  that took longer than 30 s. Changes in v0.1.11:
+  - The full check runs in chunks of 10,000 rows (keyset on seq): each chunk is fetched,
+    converted and checked in a worker thread, chained from the previous chunk's last chain hash,
+    and dropped, so the payloads are never all in memory and the event loop is free between
+    chunks. The tree is built once at the end. `load_tree` uses the same path. The findings are
+    the same as checking the log in one piece: an edited payload in any chunk gives the same
+    "payload ... was changed" message and a deleted row at a chunk boundary the same "prev_hash
+    does not match" (`tests/ledger/test_chunked_check.py`). With several edits in different
+    chunks the first chunk's finding is reported, where the one-piece check reported a payload
+    edit anywhere before a chain break; the log fails either way. The proof tree fetch is
+    chunked the same way, with its conversion in the worker thread.
+  - The warm-up starts 90 s after startup plus a random 0 to 30 s per process, so it does not
+    overlap the container switch or the anchor job's run at worker start.
+  - API processes take turns: a session-level Postgres advisory lock on a connection of its own,
+    taken by polling `pg_try_advisory_lock` (no statement waits past the command timeout) and
+    released in `finally` (the connection is discarded if the release fails). A process that
+    finds the lock taken waits and then warms its own caches; it never skips.
+  - "warmup done" logs `max_loop_lag_s`, the worst overshoot of a 0.5 s sleep during the
+    warm-up, and `waited_s`, the time spent waiting for the turn.
+  - `tree_cache._build` and `verify_appended` only read the entry they grow from and return a
+    new entry and tree, so a proof request reading the shared entry during an extension in a
+    worker thread is safe (checked for PR #25; pinned by tests).
+  - Timings, the same 100,004 event log on the laptop (`test_large_log.py`, one run): the
+    warm-up of the clinic took 10.25 s with a worst event loop lag of 0.293 s, health answered
+    within 0.295 s; the full audit check took 8.82 s, with rows appended since 0.25 s.
 - The records check reads and decrypts every committed row of the clinic when it is not cached.
   Not measured.
 - The records check cache can be stale between checkpoints: a row changed after the cached result

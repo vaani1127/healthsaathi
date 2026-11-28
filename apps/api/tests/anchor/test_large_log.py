@@ -177,17 +177,20 @@ async def test_a_100000_event_log_does_not_block_the_api(
     tree_cache.clear()
     clear_verified()
 
-    async def warm() -> dict[str, float | None]:
+    async def warm() -> dict[str, Any]:
         return await warm_caches([clinic])
 
-    seconds, took, slowest = await timed_while_probing(client, warm)
-    assert seconds[str(clinic)] is not None and check_stats["full"] == 1
+    warmed, took, slowest = await timed_while_probing(client, warm)
+    assert warmed["clinic_seconds"][str(clinic)] is not None and check_stats["full"] == 1
     results["startup warm-up (empty caches)"] = (took, slowest)
+    loop_lag = warmed["max_loop_lag_s"]
 
     print(
         f"\n{cp.head.tree_size} events; full re-hash of the log (old request path): {rehash:.2f} s"
     )
     for name, (took, slow) in results.items():
         print(f"{name}: {took:.2f} s, slowest concurrent health answer {slow:.3f} s")
+    print(f"worst event loop lag during the warm-up: {loop_lag:.3f} s")
     for name, (_, slow) in results.items():
         assert slow < 1.0, f"{name}: health answered in {slow:.3f} s"
+    assert loop_lag < 1.0, f"event loop lag during the warm-up: {loop_lag:.3f} s"
