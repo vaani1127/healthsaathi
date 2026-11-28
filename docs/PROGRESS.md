@@ -88,10 +88,15 @@ to the public GitHub repository vaani1127/healthsaathi-witness and stamped with 
 synthetic activity bot makes visits during clinic hours so the log keeps growing. Set-up steps
 are in `docs/RUNBOOK.md`.
 
-The deployed release is v0.1.6: the deploy finished on 11 November 2026, with the worker started
-at 09:29:54 UTC (14:59:54 IST), between OPD sessions. It changes only the anchor staleness
-warning. The fix for the anchor timer that stalled from 5 to 10 November came in v0.1.5 (worker
-started 10 November 2026, 18:47:10 UTC); see `docs/CHANGELOG.md`.
+The deployed release is v0.1.11 (28 November 2026, deploy finished 18:20:50 UTC, 23:50 IST,
+after the evening OPD session). Since v0.1.8 (27 November) clinical record versions are
+committed to the audit log and anchored, and "Check this record" verifies a record in the
+browser (tamper-evident, ADR 0011); older records were backfilled on 27 November and are covered
+from 15:41 UTC that day. v0.1.9 fixed a 502 in the record check, v0.1.10 added a startup warm-up
+of the caches, and v0.1.11 made that warm-up safe on the small VM after it restarted the API
+workers once; times, counts and checks are in the CHANGELOG Deviations. The fix for the anchor
+timer that stalled from 5 to 10 November came in v0.1.5 (worker started 10 November 2026,
+18:47:10 UTC).
 
 ## Anchoring and overhead study (P16)
 

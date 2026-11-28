@@ -299,7 +299,8 @@ Deploy order, in short: duplicate `parent_id` check (step 3), deploy (step 4), b
 
 ### First deploy of record versions (migrations 0008 and 0009) on a database with history
 
-Nothing here has been run against the live database. Steps 1 to 3 are before the tag.
+Steps 1 to 3 are before the tag. Run on the live demo on 27 November 2026 (v0.1.8); the
+times and counts are in the CHANGELOG Deviations.
 
 1. Try it locally first: `make migrate`, then `make backfill-record-versions` (dry run, prints
    counts per clinic and record type), then `make backfill-record-versions ARGS="--apply"`, then
@@ -346,6 +347,26 @@ Nothing here has been run against the live database. Steps 1 to 3 are before the
 10. Add a dated line to the CHANGELOG Deviations with the time the backfill ran and its counts
     (from the script output). Backfilled records are covered only from that time, and the
     integrity check says so (`backfilled`, `covered_since`).
+
+### After a deploy: warm-up and first calls
+
+Each API worker process keeps its own proof tree and audit check result in memory. When it
+starts it warms them in the background (`app/anchor/warmup.py`), 90 to 120 s after startup, one
+process at a time; until then the first integrity check and the first audit page are slow (5.88 s
+and 14.39 s on v0.1.9). Wait for both workers, about 4 minutes after the deploy:
+
+`sudo docker logs --since 15m healthsaathi-api-1 2>&1 | grep '"warmup'`
+
+Two "warmup done" lines (one per worker, the second after the first) with `clinic_seconds` for
+each clinic, `waited_s` and `max_loop_lag_s` (3.5 to 3.8 s on v0.1.11). Also check there is no
+"Child process ... died" line: `sudo docker logs --since 15m healthsaathi-api-1 2>&1 | grep died`.
+A clinic with `null` failed to warm; its caches fill on the first request, so this is not an
+outage, but read the "warmup failed for a clinic" line. The admin audit page after new activity checks only the
+new rows; an edit to older rows makes it run the full check again.
+
+Patient receipts cannot be tried over HTTP from a laptop (patients sign in with an emailed code).
+To check one after a deploy, build it inside the API container with the receipt service function
+in a transaction that is rolled back, as done on 28 November 2026 (CHANGELOG Deviations).
 
 ## Detection
 

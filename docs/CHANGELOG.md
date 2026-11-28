@@ -8,6 +8,80 @@ Changes that depart from docs/SPEC.md, from what the experiments did, or from an
 each with its date, reason and effect. Deviations from the registered experiment plan made before
 this heading existed are in section 9 of experiments/PREREGISTRATION.md.
 
+- **27 and 28 November 2026: record versions deployed to the live demo (v0.1.8 to v0.1.11),
+  backfill of older records.** Reason: a record of what ran on the live database and
+  when, as the RUNBOOK "Record integrity" steps ask. Times are UTC (IST is UTC+05:30). The
+  response times below were taken from the laptop by one-off clients during the deploy checks,
+  not by a script in this repo, and are single readings.
+  - v0.1.8 (PR #23, migrations 0008 and 0009): deploy run 15:33:52 to 15:39:20 UTC on 27
+    November; the new API served from about 15:38 UTC. Migration 0009's duplicate `parent_id`
+    guard passed (the deploy would have stopped otherwise). Records check before the backfill
+    (15:40:31 UTC): Clinic A 1,892 records, all `missing_version`; Clinic B 1,795, all
+    `missing_version`.
+  - Backfill (`app.scripts.backfill_record_versions --apply`) ran 15:41:06 to 15:41:12 UTC.
+    Versions added, Clinic A: vital 1,684, note 79, prescription 71, lab order 28, lab result 26,
+    condition 3, allergy 1 (1,892). Clinic B: vital 1,608, note 77, prescription 66, lab order
+    20, lab result 19, condition 4, allergy 1 (1,795). The dry run afterwards printed only zeros.
+    Records check after the next checkpoint and anchor (15:57:27 UTC): Clinic A 1,892 `match`
+    (1,892 backfilled, tree size 84,738), Clinic B 1,795 `match` (1,795 backfilled, tree size
+    80,788), no `pending`, `mismatch`, `missing_version` or `missing_row`.
+  - Backfilled records are covered only from 15:41 UTC on 27 November 2026 (`covered_since`
+    15:41:11 UTC): a change made to them before that time cannot be detected.
+  - The integrity check failed on v0.1.8: `GET /records/{type}/{id}/integrity` answered 502,
+    because it re-hashed the clinic's whole log (about 84,700 events) inside the event loop and
+    uvicorn ended the worker after it missed its 5 second health ping. The live demo ran v0.1.8
+    with this broken check from about 15:38 UTC on 27 November until the v0.1.9 deploy at
+    11:23 UTC on 28 November. Fix in PR #24: proofs from the stored leaf hashes through a cache,
+    the full check in a worker thread, `--timeout-worker-healthcheck 30`.
+  - CI delay: CI on main after PR #24 (943e0a6) failed twice on 27 November because GitHub
+    answered 504 while the `python` and `contracts` jobs downloaded the Foundry toolchain; no
+    test ran. A rerun on 28 November at 11:10 UTC passed, so v0.1.9 waited about 17 hours. No CI
+    change was made.
+  - v0.1.9: tag at 11:18:28 UTC, deploy run 11:18:30 to 11:23:49 UTC on 28 November, between
+    OPD sessions. No 502, and no API worker restart during the checks. First calls after the
+    deploy were slow: the integrity check of a note took 5.88 s (empty cache) and the admin audit
+    page 14.39 s (full check of about 86,000 events on the VM); the lab result and the vital
+    checks then took 0.33 s and 0.28 s, and the audit page 0.27 s. All three records were
+    `match` under a confirmed Amoy anchor (tree size 86,066,
+    https://amoy.polygonscan.com/tx/0xa940b1f1cec5f00cb65dad16388db8a6ef3bca95076ad2a650aaae9a68b59a17).
+  - Patient receipt check: patients sign in with a code sent by email, so no HTTP sign-in as a
+    patient was possible from the laptop. One receipt for the Clinic A demo patient was built
+    inside the API container with the same service function the receipt endpoint calls, in a
+    transaction that was rolled back, so nothing was written to the live log: 1.45 s in a fresh
+    process, and the browser-equivalent check (payload hash, leaf hash, inclusion proof to the
+    signed root) passed.
+  - Browser check on v0.1.9: the demo nurse opened a patient and pressed "Check this record" on
+    the newest vital: "Verified", every step Pass, including the chain anchor and the registered
+    clinic key.
+  - v0.1.10 (PR #25, startup warm-up and append-only audit check): tag at 16:41:14 UTC, deploy
+    run 16:41:16 to 16:46:51 UTC on 28 November, after the evening OPD session. Incident: both
+    API workers started their warm-up at 16:45:51 UTC and both were ended by uvicorn about 82 s
+    later ("Child process [7] died", then "[8] died", around 16:47 UTC) for missing the 30 s
+    health ping. dmesg showed no out-of-memory kill; load average 4.14 on 2 vCPUs, about 930 MB
+    of swap in use, and the anchor job's full check ran at the same time. The replacement
+    workers (processes 155 and 215) warmed in 46.7 s and 56.9 s. Caddy logged no 502 outside the
+    container switch (12 on `/ready`, 16:45:26 to 16:45:50 UTC). Cause and fix: ADR 0011.
+  - First calls on v0.1.10 at 17:21 UTC, as a new client, with the caches warmed by the
+    replacement workers 155 and 215 (not the original ones): integrity of a different note
+    1.71 s, lab result 0.22 s, vital 0.21 s, admin audit page 2.97 s (then 0.21 s); all three
+    records `match` under a confirmed Amoy anchor (tree size 88,107,
+    https://amoy.polygonscan.com/tx/0xf460a9e1d9fdc8aa065f87e4c5cab58b0e2314617e989ffa06346416a79a47d3).
+  - v0.1.11 (PR #26, chunked full check, delayed warm-up, turns): tag at 18:15:06 UTC, deploy
+    run 18:15:08 to 18:20:50 UTC on 28 November. No "Child process died" line. The two warm-ups
+    ran one after the other: the first from 18:21:54 to 18:22:09 UTC (16.5 s, waited 0.29 s for
+    its turn, worst event loop lag 3.54 s), the second from 18:22:10 to 18:22:30 UTC (26.1 s,
+    waited 6.28 s, worst lag 3.82 s). The lag stayed far below the 30 s health ping but is
+    larger than on the laptop (0.29 s, ADR 0011). First calls at 18:32 UTC, as a new client:
+    integrity of a note not checked before 1.92 s, lab result 0.33 s, vital 0.22 s, admin audit
+    page 4.17 s (then 0.24 s); all three records `match` under a confirmed Amoy anchor (tree
+    size 88,110,
+    https://amoy.polygonscan.com/tx/0xb35452813ff3b8d1cdd9f591aa6d74d80cc5c43e2d2458730b145b6205ab5543).
+    VM memory (`free -m`, used / available MB, swap used) and load average: before the deploy
+    594 / 292, swap 951, load 0.31; after the warm-ups 536 / 351, swap 781, load 0.30; after the
+    checks 458 / 428, swap 814, load 0.36.
+  - Effect on the registered results and the anchoring study: none. Snapshot B was committed on
+    24 November; `experiments/results/anchoring/live/` was not re-taken.
+
 - **17 November 2026: sign-in limits in the database (migration 0007, ADR 0003 amended).**
   Reason: the limits were counted in each API process's memory, so with 2 workers each was
   counted per worker, and a restart cleared them (`docs/APP_GAPS.md` 31); and the API believed
