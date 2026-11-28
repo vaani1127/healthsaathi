@@ -53,14 +53,15 @@ this heading existed are in section 9 of experiments/PREREGISTRATION.md.
   - Browser check on v0.1.9: the demo nurse opened a patient and pressed "Check this record" on
     the newest vital: "Verified", every step Pass, including the chain anchor and the registered
     clinic key.
-  - v0.1.10 (PR #25, startup warm-up and append-only audit check): tag at 16:41:14 UTC, deploy
-    run 16:41:16 to 16:46:51 UTC on 28 November, after the evening OPD session. Incident: both
-    API workers started their warm-up at 16:45:51 UTC and both were ended by uvicorn about 82 s
-    later ("Child process [7] died", then "[8] died", around 16:47 UTC) for missing the 30 s
-    health ping. dmesg showed no out-of-memory kill; load average 4.14 on 2 vCPUs, about 930 MB
-    of swap in use, and the anchor job's full check ran at the same time. The replacement
-    workers (processes 155 and 215) warmed in 46.7 s and 56.9 s. Caddy logged no 502 outside the
-    container switch (12 on `/ready`, 16:45:26 to 16:45:50 UTC). Cause and fix: ADR 0011.
+  - v0.1.10 (PR #25, startup warm-up and append-only audit check): tag at 16:41:14 UTC, deploy run
+    16:41:16 to 16:46:51 UTC on 28 November, after the evening OPD session. Incident: both API
+    workers started their warm-up at 16:45:51 UTC and both were ended by uvicorn about 82 s later
+    ("Child process [7] died", then "[8] died", around 16:47 UTC), most likely for missing the 30 s
+    health ping: dmesg ruled out an out-of-memory kill, but the cause was not proven. Load average
+    4.14 on 2 vCPUs, about 930 MB of swap in use, and the anchor job's full check ran at the same
+    time. The replacement workers (processes 155 and 215) warmed in 46.7 s and 56.9 s. Caddy logged
+    no 502 outside the container switch (12 on `/ready`, 16:45:26 to 16:45:50 UTC). Cause and fix:
+    ADR 0011.
   - First calls on v0.1.10 at 17:21 UTC, as a new client, with the caches warmed by the
     replacement workers 155 and 215 (not the original ones): integrity of a different note
     1.71 s, lab result 0.22 s, vital 0.21 s, admin audit page 2.97 s (then 0.21 s); all three
@@ -230,10 +231,11 @@ this heading existed are in section 9 of experiments/PREREGISTRATION.md.
 
 ### Safe warm-up: chunked full check, delayed start, turns (fix for the v0.1.10 worker restarts)
 
-- On v0.1.10 both API workers were ended by uvicorn about 82 s into their warm-up (around 16:47
-  UTC on 28 November; no out-of-memory kill, load 4.14 on 2 vCPUs, about 930 MB swap, the anchor
-  job's full check at the same time). Replacements warmed in 46.7 s and 56.9 s; no user-facing
-  502 outside the container switch. Details in ADR 0011.
+- On v0.1.10 both API workers were ended by uvicorn about 82 s into their warm-up (around 16:47 UTC
+  on 28 November), most likely for missing the 30 s health ping: dmesg ruled out an out-of-memory
+  kill, but the cause was not proven (load 4.14 on 2 vCPUs, about 930 MB swap, the anchor job's full
+  check at the same time). Replacements warmed in 46.7 s and 56.9 s; no user-facing 502 outside the
+  container switch. Details in ADR 0011.
 - `app/ledger/checkpoint.py`: the full check (`load_tree`, `verify_log`, `verify_appended`)
   runs in chunks of 10,000 rows, each converted and checked in a worker thread and chained from
   the last chunk's chain hash; payloads are never all in memory. Same findings for an edited or

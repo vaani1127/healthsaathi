@@ -199,17 +199,17 @@ claim earlier coverage.
     since the last check took 0.35 s, the startup warm-up of the clinic from empty caches 9.28 s,
     and health answered within 0.311 s while it ran (`test_large_log.py`).
 - **Warm-up incident on v0.1.10 and the fix in v0.1.11 (28 November 2026).** The v0.1.10 deploy
-  finished at 16:46:51 UTC. Both API workers started their warm-up at 16:45:51 UTC and both
-  were ended by uvicorn about 82 s later ("Child process [7] died" and "[8] died", around 16:47
-  UTC) for missing the 30 s health ping. dmesg showed no out-of-memory kill. The VM (2 vCPUs,
-  887 MB) had a load average of 4.14 and about 930 MB of swap in use, and the anchor job's own
-  full check in the worker container (started 16:45:34 UTC) ran at the same time. uvicorn
-  started replacement workers (processes 155 and 215), whose warm-ups finished in 46.7 s and
-  56.9 s. Caddy logged no 502 outside the container switch (12 on `/ready`, 16:45:26 to
-  16:45:50 UTC). Read from the VM's container logs during the deploy check. The likely cause:
-  the event loop converted every fetched row (about 86,000 payloads) to Python values before
-  handing them to the worker thread, and with three full checks at once on two CPUs in swap
-  that took longer than 30 s. Changes in v0.1.11:
+  finished at 16:46:51 UTC. Both API workers started their warm-up at 16:45:51 UTC and both were
+  ended by uvicorn about 82 s later ("Child process [7] died" and "[8] died", around 16:47 UTC),
+  most likely for missing the 30 s health ping: dmesg ruled out an out-of-memory kill, but the cause
+  was not proven. The VM (2 vCPUs, 887 MB) had a load average of 4.14 and about 930 MB of swap in
+  use, and the anchor job's own full check in the worker container (started 16:45:34 UTC) ran at the
+  same time. uvicorn started replacement workers (processes 155 and 215), whose warm-ups finished in
+  46.7 s and 56.9 s. Caddy logged no 502 outside the container switch (12 on `/ready`, 16:45:26 to
+  16:45:50 UTC). Read from the VM's container logs during the deploy check. The likely cause: the
+  event loop converted every fetched row (about 86,000 payloads) to Python values before handing
+  them to the worker thread, and with three full checks at once on two CPUs in swap that took longer
+  than 30 s. Changes in v0.1.11:
   - The full check runs in chunks of 10,000 rows (keyset on seq): each chunk is fetched,
     converted and checked in a worker thread, chained from the previous chunk's last chain hash,
     and dropped, so the payloads are never all in memory and the event loop is free between
