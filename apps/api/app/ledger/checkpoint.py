@@ -9,9 +9,11 @@ import asyncio
 import json
 import uuid
 from array import array
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
+from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from sqlalchemy import Text, cast, func, select
@@ -63,6 +65,10 @@ def tree_head(clinic_id: uuid.UUID, checkpoint: MerkleCheckpoint) -> TreeHead:
 
 Row = tuple[int, str, bytes, bytes, bytes]  # seq, payload as text, payload_hash, prev, chain
 
+# Rows per chunk of the full check: payloads are fetched, checked and dropped chunk by chunk, so
+# they are never all in memory, and the event loop is free between chunks (ADR 0011).
+CHUNK_ROWS = 10_000
+
 
 def _check_rows(clinic_id: uuid.UUID, rows: list[Row], start_prev: bytes = GENESIS) -> None:
     """Every payload re-hashed and every chain link recomputed, from `start_prev`."""
@@ -77,21 +83,29 @@ def _check_rows(clinic_id: uuid.UUID, rows: list[Row], start_prev: bytes = GENES
 
 
 def _verify_rows(clinic_id: uuid.UUID, rows: list[Row]) -> tuple[MerkleTree, list[int]]:
-    """CPU part of load_tree, run in a worker thread so it never blocks the event loop."""
+    """The whole log checked in one piece (what the request path did before v0.1.9; kept for the
+    timing in tests/anchor/test_large_log.py)."""
     _check_rows(clinic_id, rows)
     return MerkleTree([leaf_hash(r[2]) for r in rows]), [r[0] for r in rows]
 
 
-def _verify_appended(
-    clinic_id: uuid.UUID, old: tree_cache.Entry, start_prev: bytes, rows: list[Row]
-) -> tree_cache.Entry:
-    _check_rows(clinic_id, rows, start_prev)
-    return tree_cache._build(old, [(r[0], r[2]) for r in rows])
+def _check_chunk(
+    clinic_id: uuid.UUID, rows: Sequence[Any], start_prev: bytes
+) -> tuple[list[int], list[bytes], bytes]:
+    """Worker thread: convert one chunk of database rows, check it from `start_prev`, and return
+    its seqs, its leaf hashes and its last chain hash."""
+    plain = [(int(r[0]), str(r[1]), bytes(r[2]), bytes(r[3]), bytes(r[4])) for r in rows]
+    _check_rows(clinic_id, plain, start_prev)
+    return [p[0] for p in plain], [leaf_hash(p[2]) for p in plain], plain[-1][4]
 
 
-async def _rows(
-    db: AsyncSession, clinic_id: uuid.UUID, after_seq: int = -1, up_to_seq: int | None = None
-) -> list[Row]:
+def _new_entry(seqs: list[int], leaves: list[bytes]) -> tree_cache.Entry:
+    return tree_cache.Entry(array("q", seqs), MerkleTree(leaves))
+
+
+async def _chunk(
+    db: AsyncSession, clinic_id: uuid.UUID, after_seq: int, up_to_seq: int | None
+) -> Sequence[Any]:
     query = select(
         AuditEvent.seq,
         cast(AuditEvent.payload, Text),
@@ -101,8 +115,32 @@ async def _rows(
     ).where(AuditEvent.clinic_id == clinic_id, AuditEvent.seq > after_seq)
     if up_to_seq is not None:
         query = query.where(AuditEvent.seq <= up_to_seq)
-    rows = (await db.execute(query.order_by(AuditEvent.seq))).all()
-    return [(int(r[0]), str(r[1]), bytes(r[2]), bytes(r[3]), bytes(r[4])) for r in rows]
+    return (await db.execute(query.order_by(AuditEvent.seq).limit(CHUNK_ROWS))).all()
+
+
+async def _verify_from(
+    db: AsyncSession,
+    clinic_id: uuid.UUID,
+    seqs: list[int],
+    leaves: list[bytes],
+    prev: bytes,
+    up_to_seq: int | None,
+) -> tuple[list[int], list[bytes], bytes]:
+    """Check the rows after the last of `seqs` (up to `up_to_seq`), chunk by chunk (keyset on
+    seq), each chunk in a worker thread and chained from the last one's chain hash. Extends
+    `seqs` and `leaves`, which the caller owns."""
+    after = seqs[-1] if seqs else -1
+    while True:
+        rows = await _chunk(db, clinic_id, after, up_to_seq)
+        if not rows:
+            break
+        new_seqs, new_leaves, prev = await asyncio.to_thread(_check_chunk, clinic_id, rows, prev)
+        seqs.extend(new_seqs)
+        leaves.extend(new_leaves)
+        after = new_seqs[-1]
+        if len(rows) < CHUNK_ROWS:
+            break
+    return seqs, leaves, prev
 
 
 @dataclass(frozen=True)
@@ -115,18 +153,17 @@ async def load_tree(db: AsyncSession, clinic_id: uuid.UUID) -> tuple[MerkleTree,
     """Verify the clinic's chain and return its Merkle tree plus the seq of each leaf.
 
     The full check: every payload re-hashed, every chain link recomputed. Payloads are fetched
-    as text (JSONB's own output) and decoded, hashed and checked in a worker thread, so a large
-    log does not stop the API answering other requests (ADR 0011)."""
-    plain = await _rows(db, clinic_id)
-    return await asyncio.to_thread(_verify_rows, clinic_id, plain)
+    as text (JSONB's own output) in chunks and decoded, hashed and checked in a worker thread, so
+    a large log does not stop the API answering other requests (ADR 0011)."""
+    log = await verify_log(db, clinic_id, None)
+    return log.entry.tree, list(log.entry.seqs)
 
 
-async def verify_log(db: AsyncSession, clinic_id: uuid.UUID, up_to_seq: int) -> VerifiedLog:
-    """The full check (as load_tree) of the rows with seq <= up_to_seq."""
-    plain = await _rows(db, clinic_id, up_to_seq=up_to_seq)
-    tree, seqs = await asyncio.to_thread(_verify_rows, clinic_id, plain)
-    entry = tree_cache.Entry(array("q", seqs), tree)
-    return VerifiedLog(entry, plain[-1][4] if plain else GENESIS)
+async def verify_log(db: AsyncSession, clinic_id: uuid.UUID, up_to_seq: int | None) -> VerifiedLog:
+    """The full check (as load_tree) of the rows with seq <= up_to_seq (all rows if None)."""
+    seqs, leaves, last = await _verify_from(db, clinic_id, [], [], GENESIS, up_to_seq)
+    entry = await asyncio.to_thread(_new_entry, seqs, leaves)
+    return VerifiedLog(entry, last)
 
 
 async def verify_appended(
@@ -134,13 +171,16 @@ async def verify_appended(
 ) -> VerifiedLog:
     """Extend a verified log with the rows appended after it (seq above its last, up to
     `up_to_seq`): each new payload re-hashed and each new chain link recomputed from the last
-    verified chain hash. The caller must already know the verified rows are unchanged."""
-    after = done.entry.seqs[-1] if len(done.entry.seqs) else -1
-    plain = await _rows(db, clinic_id, after_seq=after, up_to_seq=up_to_seq)
-    if not plain:
+    verified chain hash. The caller must already know the verified rows are unchanged. `done`
+    is never changed: the result is a new entry with a new tree (others may be reading it)."""
+    old = done.entry
+    seqs, leaves, last = await _verify_from(
+        db, clinic_id, list(old.seqs), list(old.tree.levels[0]), done.last_chain, up_to_seq
+    )
+    if len(seqs) == old.size:
         return done
-    entry = await asyncio.to_thread(_verify_appended, clinic_id, done.entry, done.last_chain, plain)
-    return VerifiedLog(entry, plain[-1][4])
+    entry = await asyncio.to_thread(_new_entry, seqs, leaves)
+    return VerifiedLog(entry, last)
 
 
 async def leaf_index(db: AsyncSession, clinic_id: uuid.UUID, seq: int) -> int:

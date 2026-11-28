@@ -154,6 +154,27 @@ this heading existed are in section 9 of experiments/PREREGISTRATION.md.
     but a new run "with recording" also writes version leaves, so it is not comparable with the
     committed `experiments/results/load` run.
 
+### Safe warm-up: chunked full check, delayed start, turns (fix for the v0.1.10 worker restarts)
+
+- On v0.1.10 both API workers were ended by uvicorn about 82 s into their warm-up (around 16:47
+  UTC on 28 November; no out-of-memory kill, load 4.14 on 2 vCPUs, about 930 MB swap, the anchor
+  job's full check at the same time). Replacements warmed in 46.7 s and 56.9 s; no user-facing
+  502 outside the container switch. Details in ADR 0011.
+- `app/ledger/checkpoint.py`: the full check (`load_tree`, `verify_log`, `verify_appended`)
+  runs in chunks of 10,000 rows, each converted and checked in a worker thread and chained from
+  the last chunk's chain hash; payloads are never all in memory. Same findings for an edited or
+  deleted row as before.
+- `app/ledger/tree_cache.py`: the leaf fetch is chunked and converted in the worker thread.
+- `app/anchor/warmup.py`: starts 90 s after startup plus 0 to 30 s at random (0 in tests); API
+  processes take turns through a Postgres advisory lock (waiting, never skipping); "warmup done"
+  logs `max_loop_lag_s` and `waited_s`.
+- Tests: `apps/api/tests/ledger/test_chunked_check.py` (same tree over several chunks, an edited
+  row in the middle chunk and a deleted row at a chunk boundary give the same messages, an
+  extension leaves the old entry unchanged); `test_warmup.py` (two warm-ups take turns and both
+  fill their caches, the lock is released after a failure, the delay, the loop lag);
+  `test_tree_cache.py` (`_build` never changes the entry it grows from); `test_large_log.py`
+  asserts the worst loop lag during the warm-up is under 1 s.
+
 ### Startup warm-up and append-only audit check (fix for slow first calls on v0.1.9)
 
 - On v0.1.9 the 502 was gone, but the first integrity check after the deploy took 5.88 s and the

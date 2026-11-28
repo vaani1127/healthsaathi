@@ -168,3 +168,14 @@ async def test_cached_tree_is_used_by_receipts_and_the_rows_counted(
     assert fetched == 1
     assert (await client.get(url, headers=patient_actor.headers)).status_code == 200
     assert tree_cache.stats["fetches"] == fetched
+
+
+def test_extending_never_changes_the_entry_it_grew_from() -> None:
+    """Entries are shared (proof requests, the verification cache) while a newer one is built in
+    a worker thread, so _build must only read the old one."""
+    digests = [hashlib.sha256(i.to_bytes(8, "big")).digest() for i in range(40)]
+    old = tree_cache._build(None, [(i + 1, d) for i, d in enumerate(digests[:25])])
+    seqs, levels, root = list(old.seqs), [list(lv) for lv in old.tree.levels], old.tree.root()
+    new = tree_cache._build(old, [(i + 1, d) for i, d in enumerate(digests) if i >= 25])
+    assert new.size == 40 and new is not old and new.tree is not old.tree
+    assert list(old.seqs) == seqs and old.tree.levels == levels and old.tree.root() == root

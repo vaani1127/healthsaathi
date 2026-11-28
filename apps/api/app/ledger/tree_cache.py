@@ -24,7 +24,9 @@ import asyncio
 import bisect
 import uuid
 from array import array
+from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,28 +62,42 @@ def _lock(clinic_id: uuid.UUID) -> asyncio.Lock:
     return lock
 
 
+# Rows per database fetch, so a cold start does not decode the whole log in one go on the event
+# loop. Conversion to Python values happens in the worker thread (_build).
+FETCH_ROWS = 10_000
+
+
 async def _fetch(
     db: AsyncSession, clinic_id: uuid.UUID, after_seq: int, limit: int
-) -> list[tuple[int, bytes]]:
-    rows = (
-        await db.execute(
-            select(AuditEvent.seq, AuditEvent.payload_hash)
-            .where(AuditEvent.clinic_id == clinic_id, AuditEvent.seq > after_seq)
-            .order_by(AuditEvent.seq)
-            .limit(limit)
-        )
-    ).all()
+) -> list[Sequence[Any]]:
+    """Up to `limit` (seq, payload_hash) rows after `after_seq`, as database rows, in chunks."""
+    rows: list[Sequence[Any]] = []
     stats["fetches"] += 1
+    while len(rows) < limit:
+        chunk = (
+            await db.execute(
+                select(AuditEvent.seq, AuditEvent.payload_hash)
+                .where(AuditEvent.clinic_id == clinic_id, AuditEvent.seq > after_seq)
+                .order_by(AuditEvent.seq)
+                .limit(min(FETCH_ROWS, limit - len(rows)))
+            )
+        ).all()
+        rows.extend(chunk)
+        if len(chunk) < FETCH_ROWS:
+            break
+        after_seq = int(chunk[-1][0])
     stats["rows"] += len(rows)
-    return [(int(seq), bytes(digest)) for seq, digest in rows]
+    return rows
 
 
-def _build(old: Entry | None, rows: list[tuple[int, bytes]]) -> Entry:
+def _build(old: Entry | None, rows: Sequence[Sequence[Any]]) -> Entry:
+    """A new entry with `rows` (seq, payload_hash) appended to `old`. `old` and its tree are
+    only read, never changed: other requests may be reading them."""
     seqs = array("q", old.seqs if old else [])
     leaves = list(old.tree.levels[0]) if old else []
     for seq, digest in rows:
-        seqs.append(seq)
-        leaves.append(leaf_hash(digest))
+        seqs.append(int(seq))
+        leaves.append(leaf_hash(bytes(digest)))
     return Entry(seqs, MerkleTree(leaves))
 
 
